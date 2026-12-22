@@ -227,6 +227,7 @@ fn screenshot(gpu: &gpu::Gpu, sim: &mut sim::Sim, options: &Options) -> Result<(
         exposure: options.stops.exp2(),
         fade: 1.0,
         slider: 0.0,
+        loading: Default::default(),
         samples: options.samples(gpu),
         index: 0,
     };

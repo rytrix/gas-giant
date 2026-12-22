@@ -9,7 +9,12 @@ struct Post {
     stops: f32,
     range: f32,
     slider_opacity: f32,
-    _pad: f32,
+    loading: f32,           // opacity of the loading screen
+    progress: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+    text: array<vec4u, 8>,  // glyph numbers
 }
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -67,16 +72,20 @@ fn neutral(c_in: vec3f) -> vec3f {
     return mix(c, vec3f(np), g);
 }
 
-// ---------------------------------------------------------- exposure slider
+// ------------------------------------------------------------- shapes and text
 
 fn rounded(p: vec2f, half_: vec2f, r: f32) -> f32 {
     let q = abs(p) - half_ + r;
     return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// 3x5 digits, one bit per cell from the top left; 10 is a plus, 11 a minus.
-const GLYPHS: array<u32, 12> = array(
-    0x7b6fu, 0x2c97u, 0x73e7u, 0x73cfu, 0x5bc9u, 0x79cfu, 0x79efu, 0x7292u, 0x7befu, 0x7bcfu, 0x05d0u, 0x01c0u);
+// 3x5 glyphs, one bit per cell from the top left: digits, plus, minus, A to Z, percent
+// and a blank.
+const GLYPHS: array<u32, 40> = array(
+    0x7b6fu, 0x2c97u, 0x73e7u, 0x73cfu, 0x5bc9u, 0x79cfu, 0x79efu, 0x7292u, 0x7befu, 0x7bcfu, 0x05d0u, 0x01c0u,
+    0x2bedu, 0x6baeu, 0x3923u, 0x6b6eu, 0x79a7u, 0x79a4u, 0x396bu, 0x5bedu, 0x7497u, 0x126au, 0x5badu, 0x4927u,
+    0x5fedu, 0x6b6du, 0x2b6au, 0x6ba4u, 0x2b51u, 0x6badu, 0x388eu, 0x7492u, 0x5b6fu, 0x5b6au, 0x5bfdu, 0x5aadu,
+    0x5a92u, 0x72a7u, 0x52a5u, 0u);
 
 fn glyph(which: u32, p: vec2f) -> f32 {
     let c = vec2i(floor(p));
@@ -86,6 +95,8 @@ fn glyph(which: u32, p: vec2f) -> f32 {
 
 // Coverage of a mark whose signed distance is `d` pixels.
 fn mark(d: f32) -> f32 { return clamp(0.5 - d, 0.0, 1.0); }
+
+// ------------------------------------------------------------- exposure slider
 
 // Lays the slider over a display-encoded colour.
 fn slider(under: vec3f, pos: vec2f) -> vec3f {
@@ -126,6 +137,30 @@ fn slider(under: vec3f, pos: vec2f) -> vec3f {
     return mix(plated, vec3f(0.93), ink * O.slider_opacity);
 }
 
+// -------------------------------------------------------------- loading screen
+
+// A progress bar over a line of text of the same width, low in the picture.
+fn loading(under: vec3f, pos: vec2f) -> vec3f {
+    if O.loading <= 0.0 { return under; }
+    let size = vec2f(textureDimensions(src));
+    // Whole pixels keep the letters crisp.
+    let cell = max(round(size.y / 1080.0 * 3.0), 1.0);
+    let width = 32.0 * 4.0 - 1.0;
+    let origin = floor(vec2f(0.5 * (size.x - width * cell), size.y * 0.90));
+    let p = (pos - origin) / cell;
+    if p.x < -2.0 || p.x > width + 2.0 || p.y < -8.0 || p.y > 6.0 { return under; }
+
+    let bar = p - vec2f(0.5 * width, -5.0);
+    let groove = mark(rounded(bar, vec2f(0.5 * width, 0.8), 0.8) * cell);
+    let filled = groove * mark((p.x - width * O.progress) * cell);
+    var ink = max(groove * 0.22, filled * 0.9);
+    if p.x >= 0.0 && p.x < width && p.y >= 0.0 {
+        let i = u32(p.x / 4.0);
+        ink = max(ink, glyph(O.text[i / 4u][i % 4u], vec2f(p.x - 4.0 * f32(i), p.y)) * 0.75);
+    }
+    return mix(under, vec3f(0.93), ink * O.loading);
+}
+
 @fragment
 fn composite(in: VsOut) -> @location(0) vec4f {
     let sharp = textureSampleLevel(src, samp, in.uv, 0.0).rgb;
@@ -135,7 +170,7 @@ fn composite(in: VsOut) -> @location(0) vec4f {
     let enc = select(1.055 * pow(max(c, vec3f(1e-6)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
     // Triangular dither hides 8-bit banding in the terminator and glow.
     let r = hash3(vec3u(vec2u(in.pos.xy), u32(O.frame))) + hash3(vec3u(vec2u(in.pos.xy), u32(O.frame) + 9973u)) - 1.0;
-    let dithered = slider(enc + r / 255.0, in.pos.xy);
+    let dithered = loading(slider(enc + r / 255.0, in.pos.xy), in.pos.xy);
     let lin = select(pow((max(dithered, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4)), dithered / 12.92, dithered <= vec3f(0.04045));
     return vec4f(select(lin, dithered, O.encode_srgb > 0.5), 1.0);
 }

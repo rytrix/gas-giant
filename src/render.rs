@@ -44,8 +44,45 @@ struct Post {
     stops: f32,
     range: f32,
     slider_opacity: f32,
-    _pad: f32,
+    /// Opacity of the loading screen, and how far its bar is filled.
+    loading: f32,
+    progress: f32,
+    _pad: [f32; 3],
+    /// Glyph numbers of its line of text.
+    text: [[u32; 4]; LOADING_TEXT / 4],
 }
+
+/// Characters in the text of the loading screen.
+const LOADING_TEXT: usize = 32;
+
+/// What the loading screen shows.
+#[derive(Clone, Copy, Default)]
+pub struct Loading {
+    pub opacity: f32,
+    pub progress: f32,
+    pub stage: &'static str,
+}
+
+impl Loading {
+    /// The stage at the left and the percentage at the right, as glyphs of post.wgsl.
+    fn text(&self) -> [[u32; 4]; LOADING_TEXT / 4] {
+        let percent = format!("{:.0}%", (self.progress * 100.0).floor());
+        let width = LOADING_TEXT - percent.len();
+        let line = format!("{:<width$.width$}{percent}", self.stage);
+        let mut text = [[NO_GLYPH; 4]; LOADING_TEXT / 4];
+        for (cell, c) in text.as_flattened_mut().iter_mut().zip(line.bytes()) {
+            *cell = match c {
+                b'0'..=b'9' => (c - b'0') as u32,
+                b'A'..=b'Z' => 12 + (c - b'A') as u32,
+                b'%' => 38,
+                _ => NO_GLYPH,
+            };
+        }
+        text
+    }
+}
+
+const NO_GLYPH: u32 = 39;
 
 /// The exposure slider, in pixels from the top left of the window.
 #[derive(Clone, Copy)]
@@ -109,6 +146,7 @@ pub struct Frame<'a> {
     pub fade: f32,
     /// How clearly the exposure slider shows.
     pub slider: f32,
+    pub loading: Loading,
     pub samples: u32,
     pub index: u32,
 }
@@ -116,6 +154,8 @@ pub struct Frame<'a> {
 pub struct Renderer {
     planet: RenderPipeline,
     planet_groups: Vec<BindGroup>,
+    /// The same for maps that are only filled in from some mip level on.
+    unfinished: Vec<(u32, Vec<BindGroup>)>,
     down: RenderPipeline,
     up: RenderPipeline,
     composite: RenderPipeline,
@@ -153,16 +193,20 @@ impl Renderer {
             BufferUsages::UNIFORM,
         );
         let post = gpu.buffer("post", size_of::<Post>() as u64, BufferUsages::UNIFORM);
-        let map_sampler = gpu.device.create_sampler(&SamplerDescriptor {
-            label: Some("clouds"),
-            address_mode_u: AddressMode::Repeat,
-            address_mode_v: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Linear,
-            min_filter: FilterMode::Linear,
-            mipmap_filter: MipmapFilterMode::Linear,
-            anisotropy_clamp: 16,
-            ..Default::default()
-        });
+        // An unfinished map has only its coarser levels filled in.
+        let map_sampler = |finest: u32| {
+            gpu.device.create_sampler(&SamplerDescriptor {
+                label: Some("clouds"),
+                address_mode_u: AddressMode::Repeat,
+                address_mode_v: AddressMode::ClampToEdge,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: MipmapFilterMode::Linear,
+                anisotropy_clamp: 16,
+                lod_min_clamp: finest as f32,
+                ..Default::default()
+            })
+        };
         let sampler = gpu.device.create_sampler(&SamplerDescriptor {
             label: Some("post"),
             mag_filter: FilterMode::Linear,
@@ -173,23 +217,34 @@ impl Renderer {
         let planet = gpu.fullscreen(&planet_module, "fs", HDR, None);
         let layout = planet.get_bind_group_layout(0);
         let volume = Volume::new(gpu, sim, size, volume_scale);
-        let planet_groups = (0..CYCLE)
-            .map(|phase| {
-                let [velocity, older, newest] = sim.shown(phase);
-                gpu.bind(
-                    &layout,
-                    &[
-                        (0, globals.as_entire_binding()),
-                        (1, BindingResource::TextureView(velocity)),
-                        (2, BindingResource::TextureView(older)),
-                        (3, BindingResource::TextureView(newest)),
-                        (4, BindingResource::Sampler(&map_sampler)),
-                        (5, BindingResource::TextureView(&volume.noise_view)),
-                        (6, BindingResource::Sampler(&volume.tile)),
-                    ],
-                )
-            })
+        let groups_from = |finest: u32| -> Vec<BindGroup> {
+            let map_sampler = map_sampler(finest);
+            (0..CYCLE)
+                .map(|phase| {
+                    let [velocity, older, newest] = sim.shown(phase);
+                    gpu.bind(
+                        &layout,
+                        &[
+                            (0, globals.as_entire_binding()),
+                            (1, BindingResource::TextureView(velocity)),
+                            (2, BindingResource::TextureView(older)),
+                            (3, BindingResource::TextureView(newest)),
+                            (4, BindingResource::Sampler(&map_sampler)),
+                            (5, BindingResource::TextureView(&volume.noise_view)),
+                            (6, BindingResource::Sampler(&volume.tile)),
+                        ],
+                    )
+                })
+                .collect()
+        };
+        let planet_groups = groups_from(0);
+        let mut unfinished: Vec<_> = sim
+            .levels()
+            .iter()
+            .filter(|&&level| level > 0)
+            .map(|&level| (level, groups_from(level)))
             .collect();
+        unfinished.dedup_by_key(|u| u.0);
 
         // Each upsample is averaged with the level it lands on.
         let half = BlendComponent {
@@ -212,6 +267,7 @@ impl Renderer {
         Self {
             planet,
             planet_groups,
+            unfinished,
             down,
             up,
             composite,
@@ -313,6 +369,7 @@ impl Renderer {
         gpu.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let slider = Slider::new(w, h);
+        let loading = &frame.loading;
         let post = Post {
             fade: frame.fade,
             bloom: 0.035,
@@ -321,8 +378,11 @@ impl Renderer {
             slider: [slider.x, slider.top, slider.bottom, slider.unit],
             stops: frame.stops,
             range: Slider::RANGE,
-            slider_opacity: frame.slider,
-            _pad: 0.0,
+            slider_opacity: frame.slider * (1.0 - loading.opacity),
+            loading: loading.opacity,
+            progress: loading.progress,
+            _pad: [0.0; 3],
+            text: loading.text(),
         };
         gpu.queue
             .write_buffer(&self.post, 0, bytemuck::bytes_of(&post));
@@ -366,7 +426,9 @@ impl Renderer {
         // Nothing outside is visible from deep below the clouds.
         let buried = altitude < -0.035;
         if !buried {
-            let group = &self.planet_groups[sim.phase()];
+            let finest = sim.finest_level();
+            let groups = self.unfinished.iter().find(|u| u.0 == finest);
+            let group = &groups.map_or(&self.planet_groups, |u| &u.1)[sim.phase()];
             pass(&t.hdr, clear, &self.planet, group, 0.0);
         }
         if weight > 0.0 {
@@ -391,6 +453,28 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_text_fits_its_line() {
+        let read = |progress, stage| {
+            let loading = Loading {
+                opacity: 1.0,
+                progress,
+                stage,
+            };
+            let letter = |&g: &u32| match g {
+                0..=9 => (b'0' + g as u8) as char,
+                12..=37 => (b'A' + g as u8 - 12) as char,
+                38 => '%',
+                _ => ' ',
+            };
+            let text = loading.text();
+            text.as_flattened().iter().map(letter).collect::<String>()
+        };
+        assert_eq!(read(0.079, "WINDS"), format!("WINDS{:25}7%", ""));
+        assert_eq!(read(1.0, "WINDS"), format!("WINDS{:23}100%", ""));
+        assert!(read(1.0, "A STAGE WITH FAR TOO LONG A NAME TO SHOW").ends_with("100%"));
+    }
 
     #[test]
     fn slider_spans_its_range() {

@@ -2,7 +2,7 @@
 
 use crate::camera::{Camera, Controls, View};
 use crate::gpu::Gpu;
-use crate::render::{Frame, Renderer, Slider};
+use crate::render::{Frame, Loading, Renderer, Slider};
 use crate::sim::Sim;
 use crate::{Options, capture};
 use std::collections::HashSet;
@@ -31,7 +31,9 @@ const CLICK: Duration = Duration::from_millis(250);
 const DIAL_SPEED: f32 = 7.0;
 const TITLE: &str = "Gas Giant (right click: look, w a s d: move, q e: roll, left drag: sun, scroll: speed, - =: brightness)";
 /// GPU time spent forming the initial weather between window updates.
-const SPIN_UP_SLICE: Duration = Duration::from_millis(60);
+const SPIN_UP_SLICE: Duration = Duration::from_millis(28);
+/// How long the loading screen takes to disappear.
+const UNVEIL_SECONDS: f32 = 1.0;
 
 struct State {
     window: Arc<Window>,
@@ -47,12 +49,16 @@ struct State {
     /// Frame statistics for the log, in seconds.
     total: f32,
     worst: f32,
+    /// When the program started.
+    started: Instant,
     /// When the swapchain was last configured.
     configured: Instant,
     /// Fraction of the next simulation step already shown.
     phase: f32,
     rotation: f64,
     fade: f32,
+    /// Opacity of the loading screen.
+    veil: f32,
     paused: bool,
     weather: f32,
     spin: f32,
@@ -93,6 +99,7 @@ pub fn run(options: Options) -> Result<(), String> {
 
 impl State {
     fn new(event_loop: &ActiveEventLoop, options: &Options) -> Result<Self, String> {
+        let started = Instant::now();
         let attributes = Window::default_attributes()
             .with_title("Gas Giant")
             .with_inner_size(LogicalSize::new(options.size.0, options.size.1));
@@ -118,7 +125,8 @@ impl State {
         if let Some(srgb) = caps.formats.iter().find(|f| f.remove_srgb_suffix() != **f) {
             config.format = *srgb;
         }
-        config.present_mode = PresentMode::AutoVsync;
+        // Waiting for the screen would only slow down the loading; `update` turns it on.
+        config.present_mode = PresentMode::AutoNoVsync;
         surface.configure(&gpu.device, &config);
 
         let sim = Sim::new(&gpu, options.dye_width(&gpu));
@@ -149,10 +157,12 @@ impl State {
             frame: 0,
             total: 0.0,
             worst: 0.0,
+            started,
             configured: Instant::now(),
             phase: 0.0,
             rotation: 0.0,
             fade: 0.0,
+            veil: 1.0,
             paused: false,
             weather: 1.0,
             spin: 1.0,
@@ -199,25 +209,33 @@ impl State {
         }
         let seconds = elapsed.min(0.1);
 
+        self.fade = (self.fade + seconds / FADE_SECONDS).min(1.0);
         if !self.sim.spin_up_done() {
             // Work in slices so the window stays responsive. Timing the GPU itself keeps
             // this quick even when the compositor throttles a hidden window.
+            if self.frame == 0 {
+                log::info!("set up in {:.1} s", self.started.elapsed().as_secs_f32());
+            }
             let start = Instant::now();
             while start.elapsed() < SPIN_UP_SLICE && !self.sim.spin_up_done() {
-                for _ in 0..4 {
+                for _ in 0..2 {
                     if !self.sim.spin_up_done() {
                         self.sim.spin_up_step(&self.gpu);
                     }
                 }
                 self.gpu.wait();
             }
+            self.sim.prepare_preview(&self.gpu);
+            // Keep the great spot in view, facing longitude 0.
+            self.rotation = -self.sim.spot_lon() as f64;
             let percent = (self.sim.spin_up_progress() * 100.0) as u32;
             self.window
                 .set_title(&format!("Gas Giant: forming weather {percent}%"));
             if self.sim.spin_up_done() {
                 self.window.set_title(TITLE);
-                // Open with the great spot facing longitude 0.
-                self.rotation = -self.sim.spot_lon() as f64;
+                log::info!("ready after {:.1} s", self.started.elapsed().as_secs_f32());
+                self.config.present_mode = PresentMode::AutoVsync;
+                self.configure();
             }
             return;
         }
@@ -226,7 +244,7 @@ impl State {
         if let Some((_, direction)) = self.dial {
             self.expose(self.stops + direction * DIAL_SPEED * seconds);
         }
-        self.fade = (self.fade + seconds / FADE_SECONDS).min(1.0);
+        self.veil = (self.veil - seconds / UNVEIL_SECONDS).max(0.0);
         let time = if self.paused {
             0.0
         } else {
@@ -303,6 +321,7 @@ impl State {
 
     fn frame_info<'a>(&self, view: &'a View, samples: u32) -> Frame<'a> {
         let fade = self.fade * self.fade * (3.0 - 2.0 * self.fade);
+        let loading = !self.sim.spin_up_done();
         // Quiet until it is wanted.
         let slider = if self.sliding || self.over_slider() {
             1.0
@@ -312,11 +331,17 @@ impl State {
         Frame {
             view,
             rotation: self.rotation,
-            blend: self.phase,
+            // The older of two unfinished states is not fit to be seen.
+            blend: if loading { 1.0 } else { self.phase },
             stops: self.stops,
             exposure: self.stops.exp2(),
             fade,
             slider,
+            loading: Loading {
+                opacity: self.veil,
+                progress: self.sim.spin_up_progress(),
+                stage: self.sim.spin_up_stage(),
+            },
             samples,
             index: self.frame,
         }
@@ -367,6 +392,7 @@ impl State {
         let size = (self.config.width, self.config.height);
         let mut frame = self.frame_info(&view, self.samples.max(16));
         frame.slider = 0.0;
+        frame.loading = Loading::default();
         match capture::save_png(&self.gpu, &self.sim, &frame, size, self.volume_scale, &path) {
             Ok(()) => println!("saved {}", path.display()),
             Err(e) => eprintln!("{e}"),
