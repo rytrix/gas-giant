@@ -1,0 +1,18 @@
+[package]
+name = "gas-giant"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+env_logger = "0.11.13"
+glam = { version = "0.34.4", features = ["bytemuck"] }
+log = "0.4.35"
+png = "0.18.1"
+pollster = "1.0.3"
+wgpu = "31.0.1"
+winit = "0.30.13"
+
+# The CPU side is light, but the solver tables are built in f64 at start-up.
+[profile.dev]
+opt-level = 1
